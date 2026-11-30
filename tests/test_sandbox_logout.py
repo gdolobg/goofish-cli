@@ -50,9 +50,8 @@ async def test_logout_clears_browser_and_files_and_is_repeatable(state):
 
 async def test_logout_busy_preserves_login(state):
     paths, _, _, connect = state
-    with FileLock(sb.ROOT / "desktop-browser.lock"):
-        with pytest.raises(GoofishError, match="正在处理"):
-            await sb.clear_login()
+    with FileLock(sb.ROOT / "desktop-browser.lock"), pytest.raises(GoofishError, match="正在处理"):
+        await sb.clear_login()
     assert all(path.exists() for path in paths)
     connect.assert_not_awaited()
 
@@ -63,6 +62,19 @@ async def test_logout_browser_failure_does_not_claim_success(state):
     with pytest.raises(RuntimeError, match="unavailable"):
         await sb.clear_login()
     assert all(path.exists() for path in paths)
+
+
+async def test_logout_opens_blank_page_before_closing_last_window(state):
+    _, context, _, _ = state
+    old_page = context.pages[0]
+
+    async def new_page():
+        old_page.close.assert_not_awaited()
+        return SimpleNamespace()
+
+    context.new_page.side_effect = new_page
+    await sb.clear_login()
+    old_page.close.assert_awaited_once()
 
 
 def test_logout_rejects_host(monkeypatch):
@@ -87,6 +99,7 @@ def test_sandbox_logout_forwards_to_container(monkeypatch):
 
 async def test_logout_exposed_to_mcp():
     from mcp.server.fastmcp import FastMCP
+
     from goofish_cli.core.registry import discover, registry
     from goofish_cli.mcp_server import _register_one
 

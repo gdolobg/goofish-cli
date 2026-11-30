@@ -16,8 +16,8 @@ vertical 布局里扫码区和密码区并排，`.qrcode-login` 容器首屏就�
    等待新 cookie 或平台账号响应确认，不能把旧 cookie 当作新登录成功
 2. goto `/login` 登录页触发 passport iframe（首页改版后不再自动弹登录框）
 3. 按 URL 轮询 `page.frames` 找 passport frame，等 `.qrcode-login` 渲染 → QR 就绪
-4. 持续检查可见的“保持登录状态”提示，出现时选择保持，等待确认响应及提示关闭
-5. 登录 cookie 齐备且确认通过后继续观察 2 秒，再读取最终快照返回
+4. 观察本次扫码 CONFIRMED 的反馈分支；仅匹配服务端指定的保持确认请求
+5. 等待反馈链完成和登录 Cookie 齐备，再读取最终快照返回（不以固定 2 秒判定）
 6. 超时或保持登录确认失败 → 空列表，上层报 AuthRequiredError
 """
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -32,6 +33,7 @@ from urllib.parse import urlsplit
 from loguru import logger
 
 from goofish_cli.core.cookie_types import CookieRecord
+from goofish_cli.core.qr_feedback import QRFeedback
 from goofish_cli.core.session import resolve_cookie_path, write_cookies_json
 
 HOME_URL = "https://www.goofish.com/login"
@@ -43,38 +45,31 @@ _REQUIRED_LOGIN_COOKIES = ("_m_h5_tk", "unb", "cookie2")
 _DEFAULT_QR_TIMEOUT = 120
 
 
-async def _accept_keep_login(page: Any, timeout_ms: int) -> bool:
-    """只操作 passport 中可见的保持登录确认，等待服务端确认及提示消失。"""
-    for frame in page.frames:
-        if urlsplit(frame.url).hostname != "passport.goofish.com":
-            continue
-        title = frame.get_by_text("保持登录状态", exact=True)
-        for index in range(await title.count()):
-            heading = title.nth(index)
-            if not await heading.is_visible():
-                continue
-            logger.info("[qr] 检测到保持登录提示，自动选择保持")
-            button = heading.locator("..").get_by_text("保持", exact=True)
-            # 确认按钮调用 passport POST；二维码轮询本身是 GET。
-            async with page.expect_response(
-                lambda response, frame=frame: (
-                    urlsplit(response.url).hostname == "passport.goofish.com"
-                    and response.request.method == "POST"
-                    and response.request.frame == frame
-                ),
-                timeout=timeout_ms,
-            ) as pending:
-                await button.click(timeout=timeout_ms)
-                logger.info("[qr] 已点击保持，等待服务端确认")
-            response = await pending.value
-            raw = await response.json()
-            data = raw.get("content", {}).get("data", {})
-            if not response.ok or data.get("resultCode") != 100:
-                raise RuntimeError("保持登录确认未成功；未保存本次登录态")
-            await heading.wait_for(state="hidden", timeout=timeout_ms)
-            logger.info("[qr] 保持登录已获服务端确认，提示已关闭")
-            return True
-    return False
+async def _accept_keep_login(page: Any, timeout_ms: int, feedback: QRFeedback) -> bool:
+    """只点击本次服务端反馈指定的保持操作，不以任意 POST 作为确认。"""
+    frame, target = feedback.frame, feedback.confirmation_url
+    if frame is None or target is None:
+        return False
+    button = frame.get_by_role("button", name=re.compile(r"^保持(?:登录)?$")).and_(frame.locator(":visible")).last
+    logger.info("[qr] 服务端要求保持登录，等待官方确认按钮")
+    async with page.expect_response(
+        lambda response: response.url == target and response.request.method == "POST"
+        and response.request.frame == frame,
+        timeout=timeout_ms,
+    ) as pending:
+        await button.click(timeout=timeout_ms)
+    response = await pending.value
+    await feedback.capture(response, "keep")
+    if feedback.failure:
+        raise RuntimeError("保持登录确认未成功；未保存本次登录态")
+    if not feedback.pending_action:
+        try:
+            await button.wait_for(state="hidden", timeout=timeout_ms)
+        except Exception:
+            if not frame.is_detached():
+                raise
+    logger.info("[qr] 本次保持请求已确认，继续等待平台登录完成")
+    return True
 
 
 async def _find_passport_frame(page: Any, timeout_ms: int = 20000) -> Any:
@@ -87,7 +82,7 @@ async def _find_passport_frame(page: Any, timeout_ms: int = 20000) -> Any:
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         for frame in page.frames:
-            if "passport" in (frame.url or ""):
+            if urlsplit(frame.url).hostname == "passport.goofish.com":
                 return frame
         await asyncio.sleep(0.5)
     return None
@@ -120,95 +115,37 @@ async def _login_via_qr_async(timeout: int) -> list[CookieRecord]:
     # 延迟 import——单测环境没装 playwright 也能 import 本模块
     from goofish_cli.core.browser import goofish_page
 
-    # 本机用空 cookie 打开扫码页；沙箱保留常驻会话，允许平台提供快速进入。
-    sandbox = os.environ.get("GOOFISH_DESKTOP_SANDBOX") == "1"
     async with goofish_page(cookies={}, persist_session=False) as page:
-        initial = {c["name"]: c["value"] for c in await page.context.cookies()} if sandbox else {}
-        authenticated = asyncio.Event()
-        tasks = set()
-
-        async def observe(response):
-            if urlsplit(response.url).path != "/h5/mtop.taobao.idlemessage.pc.loginuser.get/1.0/":
-                return
-            try:
-                raw = await response.json()
-                if any(
-                    str(value).partition("::")[0] == "SUCCESS" for value in raw.get("ret") or []
-                ):
-                    authenticated.set()
-            except Exception:
-                pass
-
-        def schedule(response):
-            task = asyncio.create_task(observe(response))
-            tasks.add(task)
-            task.add_done_callback(tasks.discard)
-
-        if sandbox:
-            page.on("response", schedule)
-        # 轮询 cookies：扫码 → 手机确认 → passport 下发完整 session 一般 < 5s
+        feedback = QRFeedback(page)
         deadline = time.monotonic() + timeout
-        login_ready_since = None
-        kept_login = False
         try:
             await page.goto(HOME_URL, wait_until="domcontentloaded")
-            if not sandbox:
-                await page.wait_for_timeout(1500)
-                if not await _wait_for_qr(page):
-                    return []
-
-            logger.info(f"[qr] 请用手机闲鱼 App 扫码登录（{timeout}s 超时）")
-
+            logger.info("[qr] 请用手机闲鱼 App 扫码登录（{}s 超时）", timeout)
             while time.monotonic() < deadline:
-                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-                try:
-                    accepted = await _accept_keep_login(page, min(remaining_ms, 15000))
-                except Exception:
-                    logger.warning(
-                        "[qr] 保持登录检测或确认失败；未保存本次登录态，请检查登录页面后重试"
-                    )
+                if feedback.failure:
                     return []
-                if accepted:
-                    kept_login = True
-                    login_ready_since = None
+                if feedback.confirmation_url:
+                    remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                    try:
+                        await _accept_keep_login(page, min(remaining_ms, 15000), feedback)
+                    except Exception:
+                        logger.warning("[qr] 保持登录确认失败；未保存本次登录态，请检查本次扫码页面")
+                        return []
                 cookies_list = await page.context.cookies()
-                flat = {c["name"]: c["value"] for c in cookies_list}
-                confirmed = (
-                    not sandbox
-                    or authenticated.is_set()
-                    or flat.get("cookie2") != initial.get("cookie2")
-                )
-                if _has_all_login_cookies(cookies_list) and confirmed:
-                    if login_ready_since is None:
-                        login_ready_since = time.monotonic()
-                    # 给扫码后的异步提示留出显示时间，期间继续检测，不提前保存。
-                    if time.monotonic() - login_ready_since < 2:
-                        await asyncio.sleep(0.2)
-                        continue
-                    if not kept_login:
-                        logger.info("[qr] 登录验证通过，观察期内未出现保持登录提示")
-                    logger.info("[qr] 登录已确认，保存最终登录态")
+                if _has_all_login_cookies(cookies_list) and feedback.ready:
+                    logger.info(
+                        "[qr] 本次扫码登录已完成，保持确认={}；长期续接能力仍需独立验证",
+                        feedback.keep_confirmed,
+                    )
                     return [
-                        {
-                            "name": c["name"],
-                            "value": c["value"],
-                            "domain": c.get("domain", ""),
-                            "path": c.get("path", "/"),
-                        }
-                        for c in cookies_list
-                        if c.get("name") and c.get("value")
+                        {"name": c["name"], "value": c["value"],
+                         "domain": c.get("domain", ""), "path": c.get("path", "/")}
+                        for c in cookies_list if c.get("name") and c.get("value")
                     ]
-                else:
-                    login_ready_since = None
                 await asyncio.sleep(0.2)
         finally:
-            if sandbox:
-                page.remove_listener("response", schedule)
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-
-        logger.warning(f"[qr] {timeout}s 超时未登录成功")
+            await feedback.aclose()
+        logger.warning("[qr] {}s 内未观察到本次扫码流程完成，未保存本次登录态", timeout)
         return []
 
 
@@ -235,7 +172,7 @@ def login_via_qr(*, timeout: int | None = None, persist: bool = True) -> list[Co
     try:
         records = asyncio.run(_login_via_qr_async(timeout))
     except Exception as e:  # noqa: BLE001 — Playwright 起不来、Chrome 未装等都走这里
-        logger.warning(f"QR 扫码登录失败：{e}")
+        logger.warning("QR 扫码登录失败：{}", type(e).__name__)
         return []
 
     if not records:

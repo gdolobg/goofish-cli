@@ -42,9 +42,11 @@ async def clear_login() -> None:
                     browser = await playwright.chromium.connect_over_cdp(ENDPOINT)
                     context = browser.contexts[0]
                     # 先停止页面请求，避免清除后页面立即重新写入旧会话。
-                    for page in list(context.pages):
-                        await page.close()
+                    old_pages = list(context.pages)
+                    # 保留一个空白窗口，避免 Chromium 关闭最后标签后退出。
                     page = await context.new_page()
+                    for old_page in old_pages:
+                        await old_page.close()
                     cdp = await context.new_cdp_session(page)
                     try:
                         # 清除相关站点的持久存储；Cookie 在整个沙箱上下文中清除。

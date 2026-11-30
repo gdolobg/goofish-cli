@@ -1,3 +1,6 @@
+"""本次扫码反馈、准确确认匹配、完成条件和隐私回归。"""
+
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -6,136 +9,250 @@ import pytest
 
 from goofish_cli.core import browser
 from goofish_cli.core import qr_login as qr
+from goofish_cli.core.qr_feedback import QRFeedback
+
+BASE = "https://passport.goofish.com"
+TARGET = BASE + "/synthetic-keep?ticket=private"
 
 
-def prompt_page(*, visible=True, result_code=100, http_ok=True):
-    button = SimpleNamespace(click=AsyncMock())
-    heading = SimpleNamespace(is_visible=AsyncMock(return_value=visible), wait_for=AsyncMock())
-    heading.locator = Mock(return_value=SimpleNamespace(get_by_text=Mock(return_value=button)))
-    title = SimpleNamespace(count=AsyncMock(return_value=1), nth=Mock(return_value=heading))
+def response(data, *, frame=None, path="/newlogin/qrcode/query.do", ok=True):
+    request = type("Request", (), {})()
+    request.url, request.method, request.frame = BASE + path, "POST", frame
+    return SimpleNamespace(
+        request=request,
+        url=request.url,
+        ok=ok,
+        json=AsyncMock(return_value={"content": {"data": data}}),
+    )
+
+
+class Page:
+    def __init__(self):
+        self.listeners = {"request": [], "response": []}
+        self.context = SimpleNamespace(
+            cookies=AsyncMock(
+                return_value=[
+                    {"name": n, "value": "synthetic", "domain": ".goofish.com", "path": "/"}
+                    for n in ("unb", "cookie2", "_m_h5_tk")
+                ]
+            )
+        )
+
+    def on(self, event, handler):
+        self.listeners[event].append(handler)
+
+    def remove_listener(self, event, handler):
+        self.listeners[event].remove(handler)
+
+
+@pytest.mark.parametrize(
+    "action", ["keepLoginConfirm", "keepLoginConfirmDialog", "keepLoginSilentNoticeDialog"]
+)
+async def test_keep_feedback_blocks_completion_until_exact_confirmation(action):
+    f = QRFeedback(Page())
+    try:
+        # Older account responses cannot complete a new QR attempt.
+        account = response({})
+        account.json = AsyncMock(return_value={"ret": ["SUCCESS::ok"]})
+        await f.capture(account, "account")
+        assert not f.authenticated and not f.ready
+        await f.capture(
+            response(
+                {
+                    "qrCodeStatus": "CONFIRMED",
+                    "dialogAction": action,
+                    "feedbackPayload": {"dynamicUrl": {"dialogConfirmLoginUrl": TARGET}},
+                }
+            ),
+            "qr",
+        )
+        assert f.confirmation_url == TARGET and not f.ready
+        await f.capture(account, "account")
+        assert not f.ready
+        await f.capture(response({"resultCode": 100}), "keep")
+        assert f.keep_confirmed and not f.ready  # 100 alone is not completion.
+        await f.capture(response({"resultCode": 100, "processFinished": True}), "keep")
+        assert f.ready
+    finally:
+        await f.aclose()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://evil.example/keep",
+        "http://passport.goofish.com/keep",
+        "https://user:secret@passport.goofish.com/keep",
+    ],
+)
+async def test_untrusted_keep_targets_fail_closed(target):
+    f = QRFeedback(Page())
+    try:
+        await f.capture(
+            response(
+                {
+                    "qrCodeStatus": "CONFIRMED",
+                    "dialogAction": "keepLoginConfirm",
+                    "feedbackPayload": {"dynamicUrl": {"dialogConfirmLoginUrl": target}},
+                }
+            ),
+            "qr",
+        )
+        assert f.failure and not f.ready and f.confirmation_url is None
+    finally:
+        await f.aclose()
+
+
+async def test_only_new_qr_generation_binds_frame():
+    f = QRFeedback(Page())
+    first, other = object(), object()
+    try:
+        early = response({}, frame=other)
+        f.request(early.request)
+        assert f.frame is None and not f.requests
+        generate = response({}, frame=first, path="/newlogin/qrcode/generate.do")
+        generate.request.method = "GET"
+        f.request(generate.request)
+        f.request(early.request)
+        assert f.frame is first and early.request not in f.requests
+    finally:
+        await f.aclose()
+
+
+async def test_exact_keep_response_ignores_qr_poll_and_other_frame():
+    p = Page()
+    button = SimpleNamespace(click=AsyncMock(), wait_for=AsyncMock())
+    locator = SimpleNamespace(and_=lambda other: SimpleNamespace(last=button))
     frame = SimpleNamespace(
-        url="https://passport.goofish.com/mini_login.htm", get_by_text=Mock(return_value=title)
+        get_by_role=Mock(return_value=locator), locator=Mock(), is_detached=lambda: False
     )
-    response = SimpleNamespace(
-        url="https://passport.goofish.com/synthetic-confirm",
-        request=SimpleNamespace(method="POST", frame=frame),
-        ok=http_ok,
-        json=AsyncMock(return_value={"content": {"data": {"resultCode": result_code}}}),
-    )
+    f = QRFeedback(p)
+    f.frame, f.confirmation_url, f.qr_confirmed, f.pending_action = frame, TARGET, True, True
+    r = response({"resultCode": 100, "processFinished": True}, frame=frame)
+    r.url = r.request.url = TARGET
 
     @asynccontextmanager
-    async def expect_response(predicate, **kwargs):
-        assert predicate(response)
-        assert not predicate(
-            SimpleNamespace(url=response.url, request=SimpleNamespace(method="GET"))
+    async def expect(predicate, **kwargs):
+        assert predicate(r)
+        assert not predicate(response({}, frame=frame))
+        wrong = response({}, frame=object())
+        wrong.url = TARGET
+        assert not predicate(wrong)
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(r)
+        yield SimpleNamespace(value=future)
+
+    p.expect_response = expect
+    try:
+        assert await qr._accept_keep_login(p, 1000, f)
+        assert f.ready and f.keep_confirmed
+        button.click.assert_awaited_once()
+        button.wait_for.assert_awaited_once_with(state="hidden", timeout=1000)
+    finally:
+        await f.aclose()
+
+
+@pytest.mark.parametrize("terminal", [{"processFinished": True}, {"st": "synthetic"}])
+async def test_final_qr_without_keep_prompt_can_finish(terminal):
+    f = QRFeedback(Page())
+    try:
+        await f.capture(response({"qrCodeStatus": "CONFIRMED", **terminal}), "qr")
+        assert f.ready and not f.keep_confirmed
+    finally:
+        await f.aclose()
+
+
+async def test_bad_confirm_and_unknown_actions_do_not_finish():
+    f = QRFeedback(Page())
+    try:
+        await f.capture(
+            response({"qrCodeStatus": "CONFIRMED", "dialogAction": "manualVerification"}), "qr"
         )
-        assert not predicate(
-            SimpleNamespace(
-                url=response.url, request=SimpleNamespace(method="POST", frame=object())
-            )
-        )
-        assert not predicate(
-            SimpleNamespace(
-                url="https://passport.goofish.com.example.test/confirm",
-                request=SimpleNamespace(method="POST", frame=frame),
-            )
-        )
-        yield SimpleNamespace(value=resolved(response))
-
-    page = SimpleNamespace(frames=[frame], expect_response=expect_response)
-    return page, button, heading
+        assert not f.ready and f.pending_action and f.confirmation_url is None
+        await f.capture(response({"resultCode": 500}), "keep")
+        assert f.failure and not f.ready
+    finally:
+        await f.aclose()
 
 
-async def resolved(value):
-    return value
-
-
-async def test_visible_keep_login_waits_for_response_and_disappearance():
-    page, button, heading = prompt_page()
-    assert await qr._accept_keep_login(page, 1000)
-    button.click.assert_awaited_once()
-    heading.wait_for.assert_awaited_once_with(state="hidden", timeout=1000)
-
-
-async def test_hidden_template_is_not_clicked():
-    page, button, _ = prompt_page(visible=False)
-    assert not await qr._accept_keep_login(page, 1000)
-    button.click.assert_not_awaited()
-
-
-@pytest.mark.parametrize("result_code,http_ok", [(500, True), (100, False)])
-async def test_keep_login_server_failure_is_not_success(result_code, http_ok):
-    page, _, heading = prompt_page(result_code=result_code, http_ok=http_ok)
-    with pytest.raises(RuntimeError, match="未成功"):
-        await qr._accept_keep_login(page, 1000)
-    heading.wait_for.assert_not_awaited()
-
-
-async def test_untrusted_frame_is_ignored():
-    page, button, _ = prompt_page()
-    page.frames[0].url = "https://passport.goofish.com.example.test/"
-    assert not await qr._accept_keep_login(page, 1000)
-    button.click.assert_not_awaited()
-
-
-@pytest.mark.parametrize("mode", ["absent", "delayed", "failure"])
-async def test_login_waits_and_reads_final_cookies(monkeypatch, mode):
-    monkeypatch.setenv("GOOFISH_DESKTOP_SANDBOX", "1")
-    clock = [0.0]
-    monkeypatch.setattr(qr.time, "monotonic", lambda: clock[0])
+@pytest.mark.parametrize("complete", [False, True])
+async def test_login_requires_new_qr_feedback_not_old_cookies(monkeypatch, complete):
+    p = Page()
+    observers = []
+    now = [0.0]
+    monkeypatch.setattr(qr.time, "monotonic", lambda: now[0])
 
     async def sleep(seconds):
-        clock[0] += seconds
+        now[0] += seconds
+        await original_sleep(0)
 
+    original_sleep = asyncio.sleep
     monkeypatch.setattr(qr.asyncio, "sleep", sleep)
-    accepted = [False]
-    calls = []
 
-    async def accept(page, timeout):
-        calls.append(clock[0])
-        if mode == "failure":
-            raise TimeoutError("synthetic-private-url-must-not-be-logged")
-        if mode == "delayed" and clock[0] >= 0.4 and not accepted[0]:
-            accepted[0] = True
-            return True
-        return False
+    class Observer(QRFeedback):
+        def __init__(self, page):
+            super().__init__(page)
+            observers.append(self)
 
-    monkeypatch.setattr(qr, "_accept_keep_login", accept)
-    reads = [0]
+    async def goto(*args, **kwargs):
+        if complete:
+            await observers[0].capture(
+                response({"qrCodeStatus": "CONFIRMED", "processFinished": True}), "qr"
+            )
 
-    async def cookies():
-        reads[0] += 1
-        if reads[0] == 1:
-            return []
-        token = "final" if accepted[0] else "initial"
-        return [
-            {"name": name, "value": token, "domain": ".goofish.com", "path": "/"}
-            for name in ("unb", "_m_h5_tk", "cookie2")
-        ]
-
-    page = SimpleNamespace(
-        context=SimpleNamespace(cookies=cookies),
-        goto=AsyncMock(),
-        on=Mock(),
-        remove_listener=Mock(),
-    )
+    p.goto = goto
 
     @asynccontextmanager
-    async def goofish_page(**kwargs):
-        yield page
+    async def page(**kwargs):
+        yield p
 
-    monkeypatch.setattr(browser, "goofish_page", goofish_page)
+    monkeypatch.setattr(browser, "goofish_page", page)
+    monkeypatch.setattr(qr, "QRFeedback", Observer)
+    result = await qr._login_via_qr_async(1)
+    assert bool(result) == complete
+    assert p.listeners == {"request": [], "response": []}
+    assert not observers[0].tasks and not observers[0].requests
+
+
+async def test_capture_failure_logs_no_raw_response(monkeypatch):
     messages = []
+    from goofish_cli.core import qr_feedback
+
     monkeypatch.setattr(
-        qr, "logger", SimpleNamespace(info=messages.append, warning=messages.append)
+        qr_feedback,
+        "logger",
+        SimpleNamespace(
+            warning=lambda message, *args: messages.append(message.format(*args)),
+            info=lambda *args: None,
+        ),
     )
-    result = await qr._login_via_qr_async(10)
-    if mode == "failure":
-        assert result == []
-        assert "未保存" in messages[-1]
-        assert "synthetic-private-url" not in " ".join(messages)
-    else:
-        assert clock[0] >= 2
-        assert len(calls) > 2
-        assert result[0]["value"] == ("final" if mode == "delayed" else "initial")
-        assert ("未出现" in " ".join(messages)) == (mode == "absent")
+    f = QRFeedback(Page())
+    r = response({})
+    r.json = AsyncMock(side_effect=ValueError("private-token private-url"))
+    try:
+        await f.capture(r, "qr")
+        assert f.failure and not f.ready
+        assert "private" not in " ".join(messages)
+    finally:
+        await f.aclose()
+
+
+async def test_pending_feedback_tasks_are_cancelled_and_removed():
+    p = Page()
+    f = QRFeedback(p)
+    started = asyncio.Event()
+
+    async def body():
+        started.set()
+        await asyncio.Event().wait()
+
+    r = response({})
+    r.json = body
+    f.requests[r.request] = "qr"
+    f.schedule(r)
+    await started.wait()
+    tasks = tuple(f.tasks)
+    await f.aclose()
+    assert all(t.cancelled() for t in tasks)
+    assert not f.tasks and not f.requests and not f.processed
+    assert p.listeners == {"request": [], "response": []}
