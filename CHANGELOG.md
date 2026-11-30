@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.3+maxuria.20261130.1] (2026-11-30)
+
+### Maxuria distribution
+
+- Bind QR feedback to the newly generated QR frame and wait for the current scan feedback chain instead of accepting old cookies or a fixed two-second observation window.
+- Handle platform keep-login feedback with the exact server-provided confirmation URL, POST method and original frame, with sanitized completion diagnostics and cleanup.
+- Keep a blank tab open during logout to prevent Chromium from exiting when the last old window closes.
+- Refresh installation and upgrade prompts to separate current login, keep confirmation and persistent-credential resume validation without exposing credentials.
+
 ## [0.6.3+maxuria.20261130] (2026-11-30)
 
 ### Maxuria distribution

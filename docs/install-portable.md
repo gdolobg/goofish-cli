@@ -1,6 +1,6 @@
 # 其他机器安装（含独立桌面沙盒）
 
-此包为 Maxuria 本地分发版本 `0.6.3+maxuria.20261130`，不是上游 PyPI 正式发布。
+此包为 Maxuria 本地分发版本 `0.6.3+maxuria.20261130.1`，不是上游 PyPI 正式发布。
 包含此前的沙盒与下单工具，以及 首次 MCP 工具调用时自动启动 Docker Desktop 和沙盒。Windows 启动会恢复完整用户环境，避免 ProgramData 缺失，并使 Docker 独立于 MCP 客户端运行。
 
 ## 环境要求
@@ -21,7 +21,7 @@
 ```powershell
 py -3.12 -m venv C:\tools\goofish\.venv
 $python = 'C:\tools\goofish\.venv\Scripts\python.exe'
-& $python -m pip install .\goofish_cli-0.6.3+maxuria.20261130-py3-none-any.whl
+& $python -m pip install .\goofish_cli-0.6.3+maxuria.20261130.1-py3-none-any.whl
 $goofish = 'C:\tools\goofish\.venv\Scripts\goofish.exe'
 & $goofish sandbox --help
 & $goofish skills install --list
@@ -33,7 +33,7 @@ $goofish = 'C:\tools\goofish\.venv\Scripts\goofish.exe'
 
 ```sh
 python3 -m venv "$HOME/.local/share/goofish-venv"
-"$HOME/.local/share/goofish-venv/bin/python" -m pip install ./goofish_cli-0.6.3+maxuria.20261130-py3-none-any.whl
+"$HOME/.local/share/goofish-venv/bin/python" -m pip install ./goofish_cli-0.6.3+maxuria.20261130.1-py3-none-any.whl
 GOOFISH="$HOME/.local/share/goofish-venv/bin/goofish"
 "$GOOFISH" sandbox --help
 ```
@@ -114,4 +114,4 @@ Claude 默认位置：`goofish skills install`。
 
 本修订版补齐搜索结束时的监听器及任务清理，并分别报告响应超时、JSON 读取失败和结构不匹配。升级后按提示词验证同一 MCP 会话内 4 次搜索、1 次详情；出现错误应保留具体错误码，不将失败算作验收通过。
 
-本版扫码登录会自动处理可见的“保持登录状态”提示，等待同一 passport iframe 的服务端成功确认及提示关闭后返回最终登录态；无提示时在登录信号满足后观察 2 秒。失败不保存本次 CLI 登录文件。已有有效登录无需重新扫码，保持登录仍不保证平台永不要求验证。扫码路径尚未真实扫码验收。
+本版扫码登录按新二维码请求绑定实际 iframe，观察扫码反馈链，服务端要求保持时匹配准确确认地址、POST 和原 iframe；不再用固定 2 秒等待判断完成。已实测服务端未要求保持确认的扫码完成分支，以及持久凭据排除会话 Cookie 后的原生免扫码续接；服务端要求保持的确认按钮分支仅有回归测试，尚未现场触发。已有有效登录不必重新扫码，普通登录和长期续接应分开验收。保持登录不能保证永久免验证。退出登录先创建空白标签，避免关闭最后窗口导致浏览器意外退出。

@@ -1,24 +1,24 @@
 请实际执行安装或升级 Goofish MCP，并通过 Codex 已连接的 MCP 验证，使用 Docker 独立桌面沙箱模式。
 
-本次固定目标版本：0.6.3+maxuria.20261130
-Release：https://github.com/gdolobg/goofish-cli/releases/tag/v0.6.3-maxuria.20261130
+本次固定目标版本：0.6.3+maxuria.20261130.1
+Release：https://github.com/gdolobg/goofish-cli/releases/tag/v0.6.3-maxuria.20261130.1
 
 1. 检查现状
 确认操作系统、Python 3.11+、Docker 和 Linux 容器可用。检查已有 goofish 的绝对路径、Python 环境、版本、Codex MCP 配置、沙箱状态和观察端口。不要展示 Cookie 或配置中的凭据。缺少依赖时协助安装，不自动重启机器。
 
 2. 首次安装或升级
 下载上述固定 Release 的 ZIP、INSTALL.md 和 SHA256SUMS.txt，核验 SHA256 后解压，再验证 ZIP 内 CHECKSUMS.sha256。阅读 INSTALL.md，不用上游 PyPI 包替代。
-首次安装：创建独立 Python 虚拟环境，用该环境的 Python 安装 ZIP 内 goofish_cli-0.6.3+maxuria.20261130-py3-none-any.whl。
+首次安装：创建独立 Python 虚拟环境，用该环境的 Python 安装 ZIP 内 goofish_cli-0.6.3+maxuria.20261130.1-py3-none-any.whl。
 已有安装：备份现有 MCP 配置，升级原 Python 环境。用原环境 Python 执行 python -m pip install --upgrade <wheel绝对路径>，或 uv pip install --python <原环境Python绝对路径> <wheel绝对路径>。Windows 如因 MCP 进程占用 goofish.exe 而失败，先断开对应 Goofish MCP，停止其进程后再安装，不终止其他服务。
 已有 goofish update 命令时，只有确认仓库 latest Release 恰好为上述固定目标版本，才可使用该命令；否则使用固定 wheel，不安装其他版本。update 已成功重建沙箱时不重复重建。
-安装后执行 goofish version，必须显示 0.6.3+maxuria.20261130。不要复制其他机器的 Cookie、虚拟环境或 Docker 状态卷。
+安装后执行 goofish version，必须显示 0.6.3+maxuria.20261130.1。不要复制其他机器的 Cookie、虚拟环境或 Docker 状态卷。
 
 3. 沙箱与登录
 已有沙箱手动升级时，先记录原观察端口，执行 goofish sandbox stop，再执行 goofish sandbox start --rebuild --port <原端口>。保留 goofish-sandbox-state 登录态卷，禁止删除卷或执行 logout；原有有效登录不需要重新扫码。
 首次安装时执行 goofish sandbox start，再执行 goofish sandbox login，提供本机 noVNC 观察链接，等待我用闲鱼 App 扫码确认。已有登录过期时同样由我亲自登录。观察端口只绑定本机，不开放公网。
 
-本版扫码时会检测可见的“保持登录状态”提示，自动点击“保持”，等待同一 passport iframe 的服务端确认及提示关闭后才返回最终登录态。未出现提示时，在登录信号满足后观察 2 秒；检测或确认失败不会保存本次 CLI 登录文件。不要在旧版页面脚本中另行点击保持，也不要把按钮已点击当作确认成功。
-已有有效登录时，不要为测试此功能退出登录或强制重新扫码；把扫码保持登录路径标记为未实测。保持登录不保证平台永不要求重新验证。
+本版按本次二维码生成请求绑定实际登录页的 passport iframe，观察扫码 CONFIRMED 及反馈链；不能把其他标签的 iframe、旧 Cookie 或旧账号响应作为本次扫码成功依据。提示用户扫码前确认日志已绑定本次 iframe。服务端要求保持时，程序只操作官方保持按钮，并匹配服务端指定的准确确认地址、POST 及原 iframe；不再匹配任意同域 POST，也不再以固定等待 2 秒判断完成。检测或确认失败不保存本次 CLI 登录文件，不手工设置前端 keepLogin=true 或猜测确认参数。
+已有有效登录时，不要为测试此功能退出登录或强制重新扫码，扫码路径应记为本机未实测。若本次实际扫码，分别报告 keep_required、completed 和 keep_confirmed；服务端直接完成而不要求保持确认是有效分支，不能仅因未弹提示判定失败。保持登录不保证平台永不要求重新验证。
 
 4. 配置与重新连接
 只更新现有 Codex 配置的 goofish 条目，保留其他设置。command 使用目标机器实际 goofish 的绝对路径：
@@ -36,13 +36,15 @@ tool_timeout_sec = 180
 5. 实际只读验收
 必须通过 Codex 已连接的 MCP 调用验证，不能只用 CLI 结果代替：
 - 握手、列出工具正常，共 20 个工具，含 auth_logout、order_preview、order_create_unpaid。
-- auth_status 返回 ok=true、valid=true。
+- auth_status 返回 ok=true、valid=true。这只能证明当前登录有效，不能单独证明长期登录。
 - search_items 搜索“乐高 10313”，返回至少一条真实结果，再用其 item_id 调用 item_view，确认标题、价格、图片可读。
 - 分别使用 sort=credit 和 sort=active 验证排序；用 max_price=500、不传 min_price 验证最高价筛选。必须确认响应成功；明确空结果可记为零命中，不能把异常或部分结果视为通过。
 - 在同一 MCP 连接内执行搜索、详情、再连续搜索三次（共 4 次搜索、1 次详情），确认每次搜索 ok=true、complete=true，记录每次结果；不能只验收第一次成功；分别记录耗时，如实报告，不预设性能提升。session_reused 仅表示宿主机到沙箱的 MCP 会话复用，不能单独证明内部 Playwright/CDP 连接复用。
 - 连续调用只读工具，确认 ~/.goofish-cli/logs/ 有新 mcp-timing JSONL 记录，并检查复用连接时 session_reused=true。
 - 搜索失败时原样保留错误码：search_response_timeout 表示等待匹配响应超时；search_response_json_error 表示响应体读取或 JSON 解析失败；search_response_schema_mismatch 表示结构不匹配。分别记录失败调用及错误码，不把超时统称为结构变化，不将失败算作通过，不无限重试。
 - 如排序失败，保留错误中的 sort-<uuid> 编号，检查沙箱内 ~/.goofish-cli/diagnostics/search-sort/ 的对应 JSON 和截图；仅据实报告，不把采集诊断等同于排序通过。
+
+普通登录、保持确认和持久凭据免扫码续接应分开报告。前端 state.keepLogin=false、持久 Cookie 有较长有效期、或仅重启后仍可访问账号，都不足以单独判定服务端长期续接已建立。只有用户要求专项验收时，再在不改原 profile 的隔离环境排除会话 Cookie、不读取 CLI 登录文件，使用真正的 HasLogin 组件及其原生参数完成续接，并确认 processFinished=true 与后续账号接口 SUCCESS；不要用其他表单组件代替，不输出票据或 Cookie。未做此项则明确标记未验证长期续接。
 
 遇到登录或平台验证，提供沙箱观察链接，等待我亲自处理后继续，不绕过验证。不要执行 auth_logout，不发消息、不发布、不删除、不创建订单、不付款。
 最后报告版本、安装路径、配置及备份位置、沙箱及端口、各项 MCP 实测结果和未完成事项；如果本次发生扫码，分别说明保持提示是否出现、是否获得服务端确认、最终 auth_status 是否有效，不展示 Cookie、账号 ID、昵称或确认链接。首次安装和构建需要联网；Mac/Linux 和新排序逻辑尚未实机验证，请据实报告兼容情况。
