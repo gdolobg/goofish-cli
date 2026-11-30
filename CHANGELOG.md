@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.3+maxuria.20261130] (2026-11-30)
+
+### Maxuria distribution
+
+- Detect visible keep-login prompts during QR login, click Keep and wait for successful confirmation from the same passport iframe and prompt dismissal before returning final cookies.
+- Observe confirmed login for two seconds to allow delayed prompts; do not persist the current CLI login file if prompt detection or confirmation fails.
+- Add keep-login regression coverage and refresh installation and upgrade guidance without forcing existing valid sessions to log in again.
+
 ## [0.6.3+maxuria.20261127.1] (2026-11-27)
 
 ### Maxuria distribution
